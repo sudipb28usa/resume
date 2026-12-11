@@ -6,24 +6,26 @@ This guide covers moving from local-only linting to a Jenkins check that marks b
 
 - Developers see violations in their editor and terminal.
 - Jenkins runs the same checks on every build.
-- A violation makes the build UNSTABLE (yellow), not FAILURE (red). Builds still produce artifacts.
+- A lint or formatting violation makes the build UNSTABLE (yellow), not FAILURE (red). Builds still produce artifacts.
+- Installation failures still fail the build. Only lint and format results are downgraded.
 - Later, the lint stage can be changed to FAILURE, which blocks the build.
 
 ## Prerequisites
 
 - The shared config repo is in Bitbucket at `sourcecode.jnj.com/projects/ASX-JLNQ/repos/eslint-config`.
 - The repo has a tag `v1.0.0`.
-- Jenkins is installed and can reach Bitbucket over HTTPS.
+- Jenkins can reach Bitbucket over HTTPS.
+- A Jenkins credential exists for Bitbucket access. Create it as a "Username with password" credential, using a read-only Bitbucket HTTP access token as the password. Give it the ID `bitbucket-eslint-config`. Clean Jenkins agents need this credential to run `npm ci`, because the shared package is installed from a private Git repo.
 - Each project has a committed `package-lock.json`. The Jenkins stage uses `npm ci`, which requires it.
-- Node.js 18 or newer is installed on the Jenkins agent.
+- Node.js 18 or newer and Git are installed on the Jenkins agent.
 
 ## Phase 1: Publish the shared config
 
 1. Confirm the package name, license, and scope in `package.json` and `index.js`. The scope must match the `extends` value used in projects (`@jnj`).
 2. Replace the `UNLICENSED` placeholder in `package.json` with the license your company approves.
-3. Push the five files to the Bitbucket repo: `.gitignore`, `README.md`, `index.js`, `package.json`, `prettier.config.js`.
+3. Push the five files to the Bitbucket repo: `.gitignore`, `README.md`, `index.js`, `package.json`, `prettier.config.js`. This guide is internal documentation and stays out of the package repo.
 4. Tag the release: `git tag v1.0.0 && git push origin v1.0.0`.
-5. Confirm the install URL works from a machine outside your project:
+5. Confirm the install works from a machine outside your project:
 
    ```bash
    mkdir /tmp/config-check && cd /tmp/config-check && npm init -y
@@ -76,13 +78,20 @@ Pick one React and Node.js repo that is active but not critical.
 
 ## Phase 3: Add the Jenkins stage
 
-Add this stage to the project's `Jenkinsfile`. It runs the checks and marks the build UNSTABLE on failure:
+Add this stage to the project's `Jenkinsfile`. Installation runs outside `catchError`, so a failed install still fails the build. Only the lint and format checks are downgraded to UNSTABLE:
 
 ```groovy
 stage('Lint') {
   steps {
+    withCredentials([usernamePassword(credentialsId: 'bitbucket-eslint-config',
+                                      usernameVariable: 'BB_USER',
+                                      passwordVariable: 'BB_TOKEN')]) {
+      sh '''
+        git config --global credential.helper '!f() { echo username=$BB_USER; echo password=$BB_TOKEN; }; f'
+        npm ci
+      '''
+    }
     catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
-      sh 'npm ci'
       sh 'npm run lint'
       sh 'npm run format:check'
     }
@@ -92,8 +101,9 @@ stage('Lint') {
 
 How it works:
 
+- The `withCredentials` block gives Git the Bitbucket token, so `npm ci` can fetch the shared package on a clean agent. The token is masked in the console log.
 - `npm run lint` exits with code 1 when there are errors or warnings, because of `--max-warnings 0`.
-- `catchError` turns that failure into UNSTABLE. The rest of the pipeline still runs.
+- `catchError` turns a lint or format failure into UNSTABLE. The rest of the pipeline still runs.
 - Without `--max-warnings 0`, warnings would pass silently. Keep the flag.
 
 Place the stage after checkout and before build and test, so it runs early.
@@ -102,22 +112,22 @@ Place the stage after checkout and before build and test, so it runs early.
 
 Do this in a throwaway Jenkins job or a copy of the pipeline, not in production:
 
-1. Add a file with a deliberate violation, such as `var x = 1;`.
-2. Run the pipeline.
-3. Confirm the Lint stage shows yellow and the overall build is UNSTABLE.
-4. Remove the violation and confirm the build returns to SUCCESS.
+1. Add a file with a deliberate violation, such as `var x = 1;`. Confirm the Lint stage shows yellow and the overall build is UNSTABLE.
+2. Remove the violation and confirm the build returns to SUCCESS.
+3. Break the Bitbucket credential on purpose, such as by using a wrong token. Confirm the build is FAILURE, not UNSTABLE. This checks that installation errors aren't downgraded.
 
-Do not skip this step. Jenkins versions differ in how they report `catchError`, and this confirms your server behaves as expected.
+Do not skip these checks. Jenkins versions differ in how they report `catchError`, and this confirms your server behaves as expected.
 
 ## Phase 5: Optional violation report in Jenkins
 
-To show violations in the Jenkins UI instead of only the console log, install the **Warnings Next Generation** plugin. Then add an ESLint report step:
+To show violations in the Jenkins UI instead of only the console log, install the **Warnings Next Generation** plugin. Then have the lint stage write an ESLint JSON report, and publish it:
 
 ```groovy
+sh 'npx eslint . --ext .js,.jsx -f json -o eslint-report.json || true'
 recordIssues(tools: [esLint(pattern: 'eslint-report.json')])
 ```
 
-This requires writing the report, for example with `npx eslint . --ext .js,.jsx -f json -o eslint-report.json`, in the lint stage. Enable this only after Phase 4 passes.
+Enable this only after Phase 4 passes. The `|| true` keeps the report step from failing the stage, so the `npm run lint` check above still controls the UNSTABLE result.
 
 ## Phase 6: Roll out to other repos
 
@@ -129,25 +139,32 @@ For many repos, a script can copy the config files and Jenkins stage into each o
 
 ## Phase 7: Promote to hard failure (later)
 
-When the violation count is zero across repos and the team is comfortable, change the stage so violations fail the build:
+When the violation count is zero across repos and the team is comfortable, make lint violations fail the build. Keep `npm ci` outside any `catchError` wrapper, and remove the wrapper from the checks:
 
 ```groovy
 stage('Lint') {
   steps {
-    sh 'npm ci'
+    withCredentials([usernamePassword(credentialsId: 'bitbucket-eslint-config',
+                                      usernameVariable: 'BB_USER',
+                                      passwordVariable: 'BB_TOKEN')]) {
+      sh '''
+        git config --global credential.helper '!f() { echo username=$BB_USER; echo password=$BB_TOKEN; }; f'
+        npm ci
+      '''
+    }
     sh 'npm run lint'
     sh 'npm run format:check'
   }
 }
 ```
 
-Remove the `catchError` wrapper. Do this per repo, not all at once.
+Do this per repo, not all at once.
 
 ## Rollback
 
 If the lint stage causes problems, such as false positives or a broken Jenkins agent:
 
-1. Remove the stage from the `Jenkinsfile`, or wrap it with `catchError` as in Phase 3.
+1. Remove the stage from the `Jenkinsfile`, or wrap the checks with `catchError` as in Phase 3.
 2. Revert the config package to the previous tag in each repo's `package.json`.
 3. Tell the team in the chat channel what was rolled back and why.
 
@@ -155,4 +172,5 @@ If the lint stage causes problems, such as false positives or a broken Jenkins a
 
 - Changes to the standard go through pull requests to the shared config repo.
 - Release a new tag for each change, and update repos on their own schedule.
+- Rotate the Bitbucket access token on your company's schedule, and update the Jenkins credential when you do.
 - Review the upstream Airbnb config each time you bump versions. Airbnb may add rules that need overrides.
